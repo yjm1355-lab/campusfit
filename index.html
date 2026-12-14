@@ -506,5 +506,47 @@ function render(){
 render();
 loadWeather();
 </script>
+<script>
+(() => {
+  const calendarVersion = typeof showRecs === 'function';
+  const page = document.getElementById(calendarVersion ? 'page' : 'app');
+  if (!page) return;
+
+  function addRecommendButton() {
+    const results = document.getElementById('recs');
+    const title = page.querySelector('h1');
+    if (!results || !title || document.getElementById('run-outfit')) return;
+
+    const button = document.createElement('button');
+    button.id = 'run-outfit';
+    button.type = 'button';
+    button.textContent = '✨ 코디 추천 실행';
+    button.style.cssText =
+      'width:100%;margin:12px 0;padding:15px;border:0;border-radius:12px;' +
+      'background:#4843c5;color:white;font-size:16px;font-weight:700;cursor:pointer';
+
+    button.onclick = () => {
+      // 지금 고른 기온과 꾸밈 단계로 다시 계산. 착용 기록은 바꾸지 않음.
+      if (calendarVersion) showRecs();
+      else renderRecs();
+
+      const box = document.getElementById('recs');
+      if (box) {
+        box.scrollLeft = 0;
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+
+    title.insertAdjacentElement('afterend', button);
+  }
+
+  // 다른 탭에서 '오늘'로 돌아오거나 날씨 로딩이 끝나도 버튼을 유지합니다.
+  new MutationObserver(addRecommendButton).observe(page, {
+    childList: true,
+    subtree: true
+  });
+  addRecommendButton();
+})();
+</script>
 </body>
 </html>
