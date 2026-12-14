@@ -422,7 +422,7 @@ async function openCamera(mode){
  $('status').textContent='카메라 사용을 허용해 주세요.';
  try{
   if(!navigator.mediaDevices?.getUserMedia)throw Error('지원되지 않는 브라우저');
-  const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:mode==='try'?'user':'environment'},width:{ideal:800},height:{ideal:900}}});
+  const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:mode==='try'?'user':'environment'},width:{ideal:mode==='capture'?1920:800},height:{ideal:mode==='capture'?1440:900}}});
   if(tok!==modalToken){s.getTracks().forEach(t=>t.stop());return;}
   stream=s;v.srcObject=s;v.hidden=false;
   if(mode==='try')v.style.cssText='position:absolute;width:1px;height:1px;opacity:.01;pointer-events:none';
@@ -552,6 +552,368 @@ async function showModel(){
 
 render();
 fetchWeather();
+</script>
+
+<script id="cf-precision-editor-v1">
+(function installCampusFitPrecisionEditor() {
+  'use strict';
+  if (window.cfPrecisionEditorInstalled) return;
+  window.cfPrecisionEditorInstalled = true;
+
+  const longEdge = 1440;
+  const style = document.createElement('style');
+  style.textContent = `
+    #cfEdit{width:min(96vw,630px);max-height:94dvh;overflow:auto}
+    #cfEdit .tools{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0}
+    #cfEdit button[aria-pressed=true]{background:#5046bb;color:white}
+    #cfViewport{height:clamp(230px,42dvh,490px);overflow:auto;background:#e6e7ed;
+      border:1px solid #d3d6e0;border-radius:10px}
+    #cfSurface{display:block;touch-action:none;background:
+      repeating-conic-gradient(#d6d7dc 0% 25%,#fafafa 0% 50%) 0 0/18px 18px}
+    #cfEdit .sliders{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    #cfEdit .note{font-size:13px;color:#556174}
+  `;
+  document.head.appendChild(style);
+
+  const ed = document.createElement('dialog');
+  ed.id = 'cfEdit';
+  ed.setAttribute('aria-labelledby','cfEditTitle');
+  ed.innerHTML = `
+    <div class="bar"><h2 id="cfEditTitle">옷만 추출해서 저장</h2>
+      <button type="button" id="cfCancel">닫기</button></div>
+    <p id="cfInfo" role="status"></p>
+    <div id="cfViewport"><canvas id="cfSurface"></canvas></div>
+    <div class="tools">
+      <button type="button" data-mode="select">이 옷만</button>
+      <button type="button" data-mode="erase">지우기</button>
+      <button type="button" data-mode="restore">복원</button>
+      <button type="button" data-mode="pan">화면 이동</button>
+      <button type="button" id="cfUndo">되돌리기</button>
+    </div>
+    <div class="sliders">
+      <label>브러시 크기<input type="range" id="cfBrush" min="2" max="60" value="13"></label>
+      <label>화면 확대<input type="range" id="cfZoom" min="100" max="400" step="25" value="100"></label>
+    </div>
+    <label><input type="checkbox" id="cfGhost" style="width:auto">
+      편집용 원본을 희미하게 보기</label>
+    <p class="note">체크무늬와 희미한 원본은 저장되지 않아요.
+      ‘이 옷만’은 서로 떨어진 추출 영역을 구분해요. 맞닿은 두 옷은 지우기로 구분하세요.</p>
+    <div class="tools">
+      <button type="button" id="cfSave" class="primary">이 옷만 옷장에 저장</button>
+    </div>`;
+  document.body.appendChild(ed);
+
+  const el = id => document.getElementById(id);
+  const surface = el('cfSurface'), viewport = el('cfViewport');
+  const display = surface.getContext('2d');
+  const makeCanvas = (w,h) => {
+    const c=document.createElement('canvas');c.width=w;c.height=h;return c;
+  };
+
+  // 촬영·앨범이 공통으로 사용하는 준비 사진.
+  // 원본 전체 해상도를 무제한 유지하지 않고 휴대폰 메모리를 고려해 상한을 둠.
+  scalePhoto = function(src,w,h,format='image/png') {
+    const k=Math.min(1,longEdge/Math.max(w,h));
+    const cv=makeCanvas(Math.max(1,Math.round(w*k)),Math.max(1,Math.round(h*k)));
+    const g=cv.getContext('2d');
+    g.imageSmoothingEnabled=true;g.imageSmoothingQuality='high';
+    g.drawImage(src,0,0,cv.width,cv.height);
+    return cv.toDataURL(format,.94);
+  };
+
+  let seq=0, busy=false, session=null, mode='erase', pointer=null, timer=0;
+  const historyLimit=5;
+  const info=t=>{el('cfInfo').textContent=t;};
+  function setMode(v) {
+    mode=v;
+    ed.querySelectorAll('[data-mode]').forEach(b=>
+      b.setAttribute('aria-pressed',String(b.dataset.mode===v)));
+    surface.style.cursor=v==='pan'?'grab':'crosshair';
+  }
+  ed.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
+    setMode(b.dataset.mode);
+    if(mode==='restore'){
+      el('cfGhost').checked=true;paint();
+      info('희미하게 보이는 원본에서 되살릴 소매·옷자락을 칠하세요.');
+    }else if(mode==='select')info('남길 옷의 안쪽을 한 번 누르세요.');
+    else if(mode==='pan')info('확대한 화면을 드래그해서 이동하세요.');
+    else info('남아 있는 배경·손·휴대폰을 칠해서 지우세요.');
+  });
+
+  function closeEditor() {
+    seq++;clearTimeout(timer);
+    pointer=null;session=null;
+    if(ed.open)ed.close();
+    surface.width=1;surface.height=1;
+  }
+  el('cfCancel').onclick=closeEditor;
+  ed.addEventListener('cancel',e=>{e.preventDefault();closeEditor();});
+
+  function layout() {
+    if(!session)return;
+    const q=+el('cfZoom').value/100;
+    const fit=Math.min(viewport.clientWidth/session.w,
+      viewport.clientHeight/session.h);
+    surface.style.width=Math.max(1,session.w*fit*q)+'px';
+    surface.style.height=Math.max(1,session.h*fit*q)+'px';
+    surface.style.margin='0 auto';
+  }
+  el('cfZoom').oninput=layout;
+  window.addEventListener('resize',()=>{if(ed.open)layout();});
+
+  function paint() {
+    if(!session)return;
+    const s=session;
+    const g=s.composite.getContext('2d');
+    g.clearRect(0,0,s.w,s.h);
+    g.globalCompositeOperation='source-over';g.drawImage(s.photo,0,0);
+    g.globalCompositeOperation='destination-in';g.drawImage(s.mask,0,0);
+    g.globalCompositeOperation='source-over';
+    display.clearRect(0,0,s.w,s.h);
+    if(el('cfGhost').checked){
+      display.globalAlpha=.23;display.drawImage(s.photo,0,0);display.globalAlpha=1;
+    }
+    display.drawImage(s.composite,0,0);
+    el('cfUndo').disabled=!s.undo.length;
+  }
+  function schedulePaint(){
+    if(!session||session.queued)return;
+    const s=session;s.queued=true;
+    requestAnimationFrame(()=>{s.queued=false;if(s===session)paint();});
+  }
+  el('cfGhost').onchange=paint;
+
+  function remember() {
+    const s=session,g=s.mask.getContext('2d');
+    // 되돌리기에는 RGB가 아니라 투명도 1채널만 저장
+    const rgba=g.getImageData(0,0,s.w,s.h).data;
+    const a=new Uint8Array(s.w*s.h);
+    for(let i=0;i<a.length;i++)a[i]=rgba[i*4+3];
+    s.undo.push(a);if(s.undo.length>historyLimit)s.undo.shift();
+  }
+  function putAlpha(mask,alpha) {
+    const g=mask.getContext('2d'),im=g.createImageData(mask.width,mask.height);
+    for(let i=0;i<alpha.length;i++){
+      const j=i*4;im.data[j]=im.data[j+1]=im.data[j+2]=255;im.data[j+3]=alpha[i];
+    }
+    g.putImageData(im,0,0);
+  }
+  el('cfUndo').onclick=()=>{
+    if(!session?.undo.length)return;
+    putAlpha(session.mask,session.undo.pop());paint();info('마지막 편집을 되돌렸어요.');
+  };
+
+  function position(e) {
+    const r=surface.getBoundingClientRect();
+    return {x:(e.clientX-r.left)*surface.width/r.width,
+            y:(e.clientY-r.top)*surface.height/r.height};
+  }
+  function stroke(a,b) {
+    const s=session,g=s.mask.getContext('2d');
+    const radius=(+el('cfBrush').value/2)*s.w/surface.getBoundingClientRect().width;
+    g.save();
+    g.globalCompositeOperation=mode==='erase'?'destination-out':'source-over';
+    g.fillStyle=g.strokeStyle='#fff';g.lineWidth=Math.max(1,radius*2);
+    g.lineCap='round';g.lineJoin='round';
+    g.beginPath();g.moveTo(a.x,a.y);g.lineTo(b.x,b.y);g.stroke();
+    g.beginPath();g.arc(b.x,b.y,radius,0,Math.PI*2);g.fill();g.restore();
+    schedulePaint();
+  }
+
+  // 누른 픽셀이 속한 연결 영역만 남김. 원본 이미지를 임의 생성하지 않음.
+  function keepComponent(p) {
+    const s=session,w=s.w,h=s.h;
+    const x=Math.max(0,Math.min(w-1,Math.floor(p.x)));
+    const y=Math.max(0,Math.min(h-1,Math.floor(p.y)));
+    const g=s.mask.getContext('2d'),im=g.getImageData(0,0,w,h),d=im.data;
+    const start=y*w+x;
+    if(d[start*4+3]<24){info('투명한 곳이 아니라 남길 옷 안쪽을 눌러 주세요.');return;}
+    remember();
+    const seen=new Uint8Array(w*h),queue=new Int32Array(w*h);
+    let head=0,tail=0;
+    function add(i){if(!seen[i]&&d[i*4+3]>8){seen[i]=1;queue[tail++]=i;}}
+    add(start);
+    while(head<tail){
+      const i=queue[head++],xx=i%w;
+      if(xx)add(i-1);if(xx<w-1)add(i+1);
+      if(i>=w)add(i-w);if(i+w<w*h)add(i+w);
+    }
+    for(let i=0;i<seen.length;i++)if(!seen[i])d[i*4+3]=0;
+    g.putImageData(im,0,0);paint();
+    info('누른 부분과 연결된 옷만 남겼어요. 소매가 함께 사라졌다면 되돌리세요.');
+  }
+  surface.onpointerdown=e=>{
+    if(!session||pointer)return;
+    e.preventDefault();
+    const p=position(e);
+    if(mode==='select'){keepComponent(p);return;}
+    surface.setPointerCapture(e.pointerId);
+    pointer={id:e.pointerId,p,clientX:e.clientX,clientY:e.clientY,
+      left:viewport.scrollLeft,top:viewport.scrollTop};
+    if(mode!=='pan'){remember();stroke(p,p);}
+  };
+  surface.onpointermove=e=>{
+    if(!session||pointer?.id!==e.pointerId)return;
+    if(mode==='pan'){
+      viewport.scrollLeft=pointer.left+pointer.clientX-e.clientX;
+      viewport.scrollTop=pointer.top+pointer.clientY-e.clientY;return;
+    }
+    const p=position(e);stroke(pointer.p,p);pointer.p=p;
+  };
+  surface.onpointerup=surface.onpointercancel=()=>{pointer=null;};
+
+  function categoryLabels(c) {
+    const labels={
+      top:['upperclothes','dress'],outer:['upperclothes'],bottom:['pants','skirt'],
+      shoes:['leftshoe','rightshoe'],hat:['hat'],glasses:['sunglasses'],
+      bag:['bag'],scarf:['scarf']
+    };
+    return labels[c.category==='acc'?c.kind:c.category]||[];
+  }
+
+  // 추론과 저장 해상도를 분리. 모델은 작은 입력을 사용하고,
+  // 가장자리에서만 원본 색 차이를 고려해 마스크를 보정합니다.
+  function refinedMask(photo,masks) {
+    const w=photo.width,h=photo.height;
+    const small=makeCanvas(masks[0].width,masks[0].height);
+    const sg=small.getContext('2d'),si=sg.createImageData(small.width,small.height);
+    for(let y=0;y<small.height;y++)for(let x=0;x<small.width;x++){
+      let a=0;
+      for(const m of masks){
+        const mx=Math.min(m.width-1,Math.floor(x*m.width/small.width));
+        const my=Math.min(m.height-1,Math.floor(y*m.height/small.height));
+        a=Math.max(a,m.data[(my*m.width+mx)*m.channels]);
+      }
+      const j=(y*small.width+x)*4;
+      si.data[j]=si.data[j+1]=si.data[j+2]=255;si.data[j+3]=a;
+    }
+    sg.putImageData(si,0,0);
+    const mask=makeCanvas(w,h),g=mask.getContext('2d',{willReadFrequently:true});
+    g.imageSmoothingEnabled=true;g.drawImage(small,0,0,w,h);
+    const m=g.getImageData(0,0,w,h),rgba=m.data;
+    const original=photo.getContext('2d').getImageData(0,0,w,h).data;
+    const alpha=new Uint8Array(w*h);
+    for(let i=0;i<alpha.length;i++)alpha[i]=rgba[i*4+3];
+
+    const radius=Math.max(2,Math.round(Math.max(w,h)/310));
+    const offsets=[[-radius,0],[radius,0],[0,-radius],[0,radius],
+      [-radius,-radius],[radius,-radius],[-radius,radius],[radius,radius]];
+    for(let y=radius;y<h-radius;y++)for(let x=radius;x<w-radius;x++){
+      const i=y*w+x,old=alpha[i];
+      const edges=[alpha[i-radius],alpha[i+radius],alpha[i-radius*w],alpha[i+radius*w]];
+      if(Math.max(old,...edges)-Math.min(old,...edges)<80)continue;
+
+      let fg=Infinity,bg=Infinity;
+      for(const [dx,dy] of offsets){
+        const n=i+dy*w+dx,j=i*4,k=n*4;
+        const dr=original[j]-original[k],dg=original[j+1]-original[k+1],
+              db=original[j+2]-original[k+2];
+        const diff=dr*dr+dg*dg+db*db;
+        if(alpha[n]>230)fg=Math.min(fg,diff);
+        if(alpha[n]<25)bg=Math.min(bg,diff);
+      }
+      if(!Number.isFinite(fg)||!Number.isFinite(bg)||fg+bg<180)continue;
+      const vote=255*bg/(fg+bg);
+      rgba[i*4+3]=Math.round(.45*old+.55*vote);
+    }
+    g.putImageData(m,0,0);
+    return mask;
+  }
+
+  // 저장할 때만 투명 여백을 제거. 체크무늬·희미한 원본은 합성하지 않음.
+  function exportPNG(s,limit) {
+    const w=s.w,h=s.h,g=s.mask.getContext('2d');
+    const d=g.getImageData(0,0,w,h).data;
+    let l=w,t=h,r=-1,b=-1;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+      if(d[(y*w+x)*4+3]<12)continue;
+      if(x<l)l=x;if(x>r)r=x;if(y<t)t=y;if(y>b)b=y;
+    }
+    if(r<l||b<t)throw Error('옷이 남아 있지 않아요. 복원 브러시로 다시 칠해 주세요.');
+    const cw=r-l+1,ch=b-t+1,k=Math.min(1,limit/Math.max(cw,ch));
+    const out=makeCanvas(Math.max(1,Math.round(cw*k)),Math.max(1,Math.round(ch*k)));
+    const og=out.getContext('2d');og.imageSmoothingQuality='high';
+    og.drawImage(s.composite,l,t,cw,ch,0,0,out.width,out.height);
+    return out.toDataURL('image/png');
+  }
+
+  el('cfSave').onclick=()=>{
+    if(!session)return;
+    try{
+      paint();
+      const s=session;
+      const url=exportPNG(s,s.saveLimit);
+      if(!change(next=>next.clothes.push({...s.item,id:next.nextId++,photo:url}))){
+        s.saveLimit=Math.max(360,Math.floor(s.saveLimit*.7));
+        info(`저장하지 못했어요. 다시 누르면 긴 변 최대 ${s.saveLimit}px로 줄여 재시도해요. 편집 결과는 아직 남아 있어요.`);
+        return;
+      }
+      closeEditor();draft='';render();tell('투명 배경의 옷만 옷장에 저장했어요.');
+    }catch(e){info(e.message||'저장할 수 없어요.');}
+  };
+
+  const previousRegister=register;
+
+  register=async function(e){
+    e.preventDefault();
+    if(reading||busy)return;
+    // 사진 없이 등록하는 기존 동작 보존
+    if(!draft)return previousRegister(e);
+
+    const name=$('name').value.trim();
+    if(!name){$('name').focus();return;}
+    const c={name,category:$('cat').value,kind:$('kind').value,color:$('color').value,
+      thickness:+$('th').value,formality:+$('fm').value,washEvery:+$('cycle').value,
+      status:'closet',wearCount:0};
+    const src=draft,token=++seq;
+    session=null;pointer=null;busy=true;
+    el('cfZoom').value=100;el('cfGhost').checked=false;
+    el('cfSave').disabled=true;el('cfUndo').disabled=true;
+    setMode('erase');surface.width=1;surface.height=1;
+    ed.showModal();
+    info('사진을 준비하고 있어요…');
+
+    try{
+      const im=await image(src);if(token!==seq)return;
+      const k=Math.min(1,longEdge/Math.max(im.naturalWidth,im.naturalHeight));
+      const w=Math.max(1,Math.round(im.naturalWidth*k));
+      const h=Math.max(1,Math.round(im.naturalHeight*k));
+      const original=makeCanvas(w,h);
+      original.getContext('2d',{willReadFrequently:true}).drawImage(im,0,0,w,h);
+      info('옷을 자동 추출하고 있어요. 처음에는 의류 인식 모델을 내려받아요.');
+
+      let mask=null,manual=false;
+      try{
+        const seg=await segmenter();if(token!==seq)return;
+        const q=Math.min(1,640/Math.max(w,h));
+        const input=makeCanvas(Math.max(1,Math.round(w*q)),Math.max(1,Math.round(h*q)));
+        input.getContext('2d').drawImage(original,0,0,input.width,input.height);
+        const parts=await seg(input.toDataURL('image/png'));
+        if(token!==seq)return;
+        const labels=categoryLabels(c);
+        const masks=parts.filter(p=>labels.includes(String(p.label).toLowerCase()
+          .replace(/[^a-z]/g,''))).map(p=>p.mask).filter(m=>m?.data);
+        if(masks.length)mask=refinedMask(original,masks);
+      }catch(error){
+        console.warn('CampusFit: 자동 추출을 사용할 수 없음',error);
+      }
+      if(token!==seq)return;
+      if(!mask){mask=makeCanvas(w,h);manual=true;}
+      session={w,h,photo:original,mask,composite:makeCanvas(w,h),
+        item:c,undo:[],queued:false,saveLimit:1024};
+      surface.width=w;surface.height=h;
+      el('cfGhost').checked=manual;
+      setMode(manual?'restore':'erase');
+      el('cfSave').disabled=false;
+      layout();paint();
+      info(manual?
+        '자동으로 찾지 못했어요. 원본은 저장하지 않았어요. ‘복원’으로 남길 옷을 칠하거나 닫고 다시 촬영하세요.':
+        '추출 결과예요. 맞으면 바로 저장하세요. 피부가 남으면 ‘지우기’, 소매가 잘렸으면 ‘복원’을 사용하세요.');
+    }catch(error){
+      if(token===seq)info('사진을 준비하지 못했어요. 창을 닫고 다른 사진으로 다시 시도해 주세요.');
+    }finally{busy=false;}
+  };
+})();
 </script>
 </body>
 </html>
