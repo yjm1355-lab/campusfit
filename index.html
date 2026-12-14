@@ -344,7 +344,276 @@ function render(){
     '<button class="' + (tab === t[0] ? 'on' : '') + '" onclick="go(\'' + t[0] + '\')"><span>' + t[1] + '</span>' + t[2] + '</button>').join('');
   if (tab === 'today') renderRecs();
 }
+// ===== 캠퍼스핏 업데이트: 촬영 · 날씨 · 빨래통 =====
 
+// 1) 모바일 화면 스타일
+const fitStyle = document.createElement('style');
+fitStyle.textContent = `
+  .fit-actions{display:flex;gap:8px;flex-wrap:wrap;margin:9px 0}
+  .fit-actions button{flex:1;min-height:44px}
+  .fit-preview{display:block;width:100%;height:155px;object-fit:contain;
+    background:#f4f5f8;border-radius:12px;margin-top:8px}
+  .fit-preview[hidden]{display:none}
+  .fit-note{font-size:13px;line-height:1.6;color:#616875;margin:8px 0}
+  .fit-cycle{width:100%;padding:10px;border:1px solid #ddd;border-radius:10px}
+  .fit-sky{background:linear-gradient(150deg,#224c82,#467fb1 60%,#5885a6);
+    color:white;overflow:hidden}
+  .fit-sky.night{background:linear-gradient(150deg,#152238,#334867)}
+  .fit-loc{font-size:13px;letter-spacing:.04em}
+  .fit-temp{font-size:48px;line-height:1.12;font-weight:750;margin:6px 0}
+  .fit-meta{font-size:14px;line-height:1.7}
+  .fit-hours{display:flex;gap:8px;overflow-x:auto;padding:10px 0;
+    border-top:1px solid #ffffff55;margin-top:12px}
+  .fit-hour{min-width:55px;text-align:center;font-size:13px;line-height:1.6}
+  .fit-hour b{display:block;font-size:20px}
+  .fit-days{margin-top:8px;font-size:14px}
+  .fit-day{display:flex;justify-content:space-between;gap:8px;
+    padding:7px 0;border-bottom:1px solid #ffffff33}
+  .fit-sky .fit-note{color:white}
+  .fit-manual{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px}
+  .fit-manual input{width:64px}
+`;
+document.head.appendChild(fitStyle);
+
+// 2) 옷장: 카메라 / 앨범 버튼, 미리보기, 개별 세탁 주기
+const fitOldCloset = viewCloset;
+viewCloset = function () {
+  const box = document.createElement('div');
+  box.innerHTML = fitOldCloset();
+
+  const file = box.querySelector('#f-photo');
+  file.hidden = true;
+  file.setAttribute('onchange', 'fitPreviewPhoto(this)');
+  file.insertAdjacentHTML('afterend', `
+    <div class="fit-actions">
+      <button type="button" onclick="fitPickPhoto(true)">📷 사진 찍기</button>
+      <button type="button" onclick="fitPickPhoto(false)">▧ 앨범에서 선택</button>
+    </div>
+    <img id="fit-preview" class="fit-preview" alt="등록할 옷 미리보기" hidden>
+  `);
+
+  const cat = box.querySelector('#f-cat');
+  cat.setAttribute('onchange',
+    "document.getElementById('fit-cycle').value = WASH[this.value]");
+  const add = box.querySelector('button[onclick="addCloth()"]');
+  add.insertAdjacentHTML('beforebegin', `
+    <label for="fit-cycle">몇 번 입으면 빨래를 제안할까요?</label>
+    <input id="fit-cycle" class="fit-cycle" type="number"
+      min="0" max="99" step="1" value="${WASH[cat.value]}">
+    <p class="fit-note">예: 티셔츠 1회, 청바지 4회. 0은 제안 끄기예요.
+    횟수를 채워도 옷이 자동으로 빨래통에 들어가지는 않아요.</p>
+  `);
+
+  // 이모지만 있던 기존 버튼을 알아보기 쉽게 바꿈
+  box.querySelectorAll('button[onclick^="toLaundry("]').forEach(btn => {
+    btn.textContent = '빨래통에 넣기';
+  });
+  return box.innerHTML;
+};
+
+function fitPickPhoto(camera) {
+  const input = document.getElementById('f-photo');
+  if (camera) input.setAttribute('capture', 'environment');
+  else input.removeAttribute('capture');
+  input.click();
+}
+
+let fitPreviewUrl = '';
+function fitPreviewPhoto(input) {
+  if (fitPreviewUrl) URL.revokeObjectURL(fitPreviewUrl);
+  fitPreviewUrl = '';
+  const img = document.getElementById('fit-preview');
+  const file = input.files[0];
+  img.hidden = !file;
+  if (file) {
+    fitPreviewUrl = URL.createObjectURL(file);
+    img.src = fitPreviewUrl;
+  } else img.removeAttribute('src');
+}
+
+addCloth = async function () {
+  const get = id => document.getElementById(id);
+  const name = get('f-name').value.trim();
+  const cycle = get('fit-cycle').valueAsNumber;
+  if (!name) return toast('옷 이름을 입력해 주세요');
+  if (!Number.isInteger(cycle) || cycle < 0 || cycle > 99) {
+    return toast('세탁 주기는 0~99 사이 정수로 입력해 주세요');
+  }
+
+  const file = get('f-photo').files[0];
+  const item = {
+    name, category: get('f-cat').value, color: get('f-color').value,
+    formality: +get('f-form').value, thickness: +get('f-thick').value,
+    photo: '', status: 'closet', wearCount: 0, washEvery: cycle
+  };
+  const button = document.querySelector('button[onclick="addCloth()"]');
+  button.disabled = true;
+  try {
+    if (file) {
+      item.photo = await readPhoto(file);
+      if (!item.photo) throw new Error('사진을 읽지 못했어요. 다른 사진을 골라 주세요.');
+    }
+    // 저장이 성공한 뒤에만 화면의 데이터도 변경
+    const next = {
+      ...S, nextId: S.nextId + 1,
+      clothes: [...S.clothes, {...item, id: S.nextId}]
+    };
+    try { localStorage.setItem(KEY, JSON.stringify(next)); }
+    catch { throw new Error('저장 공간이 부족하거나 브라우저 저장이 차단돼 있어요.'); }
+    S = next;
+    if (fitPreviewUrl) URL.revokeObjectURL(fitPreviewUrl);
+    fitPreviewUrl = '';
+    render();
+    toast('옷장에 등록했어요');
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+// 3) 빨래통: 잘못 넣은 옷 꺼내기와 실제 세탁 완료를 구분
+viewLaundry = function () {
+  const items = S.clothes.filter(c => c.status === 'laundry');
+  let html = `<h1>빨래통</h1>
+    <p class="fit-note">여기 있는 옷은 코디에서 제외돼요.
+    세탁하고 다 말랐을 때 ‘빨래 완료’를 눌러 주세요.</p>`;
+  if (!items.length) return html + '<div class="card empty">빨래통이 비어 있어요.</div>';
+
+  return html + `<div class="card"><strong>빨래통 · ${items.length}벌</strong>` +
+    items.map(c => row(c,
+      `<button class="sm" onclick="toCloset(${c.id})">그냥 꺼내기</button>`
+    )).join('') +
+    `<button class="main" onclick="fitFinishWash()">빨래 완료 · ${items.length}벌 옷장으로</button>
+     <p class="fit-note">‘그냥 꺼내기’는 세탁하지 않은 것으로 보아 착용 횟수를 유지해요.
+     ‘빨래 완료’는 세탁 후 착용 횟수를 0으로 되돌려요.</p></div>`;
+};
+
+function fitFinishWash() {
+  if (confirm('빨래통의 옷이 모두 말랐나요? 전부 옷장으로 돌려보낼게요.')) washAll();
+}
+
+// 정말 빨래 때문에 조합이 막힌 경우에만 빨래 안내
+const fitOldRecs = renderRecs;
+renderRecs = function () {
+  fitOldRecs();
+  const empty = document.querySelector('#recs .empty');
+  if (!empty || !S.clothes.length) return;
+
+  const tops = S.clothes.filter(c => c.category === 'top' && topOk(c, temp));
+  const bottoms = S.clothes.filter(c => c.category === 'bottom' && bottomOk(c, temp));
+  if (!tops.length || !bottoms.length) {
+    empty.textContent = '등록된 옷 중 지금 기온에 맞는 상의·하의 조합이 없어요.';
+    return;
+  }
+  const missing = [];
+  if (!tops.some(c => c.status === 'closet')) missing.push('상의');
+  if (!bottoms.some(c => c.status === 'closet')) missing.push('하의');
+  if (missing.length) {
+    empty.innerHTML = `🧺 빨래할 때가 됐어요.<br>
+      지금 기온에 맞는 ${missing.join('와 ')}가 모두 빨래통에 있어요.<br>
+      <button class="sm" onclick="go('laundry')">빨래통 보기</button>`;
+  }
+};
+
+// 4) 날씨: 학교 기준 현재 날씨, 시간별 12시간, 일별 7일 예보
+let fitWeather = null, fitWeatherState = 'loading';
+
+function fitCondition(code, day = true) {
+  if (code === 0) return [day ? '☀️' : '🌙', '맑음'];
+  if (code === 1 || code === 2) return [day ? '🌤️' : '☁️', '구름 조금'];
+  if (code === 3) return ['☁️', '흐림'];
+  if ([45,48].includes(code)) return ['🌫️', '안개'];
+  if (code >= 95) return ['⛈️', '뇌우'];
+  if ([71,73,75,77,85,86].includes(code)) return ['🌨️', '눈'];
+  if ([51,53,55,56,57].includes(code)) return ['🌦️', '이슬비'];
+  if ([61,63,65,66,67,80,81,82].includes(code)) return ['🌧️', '비'];
+  return ['🌡️', '날씨'];
+}
+
+const fitNum = (n, unit) => Number.isFinite(n) ? Math.round(n) + unit : '—';
+
+function fitWeatherCard() {
+  const manual = `<label class="fit-manual">코디 기준 체감온도
+    <input type="number" value="${temp}" onchange="setTemp(this.value)"> °C
+    </label>`;
+  if (!fitWeather) {
+    return `<section class="card weather fit-sky">
+      <div class="fit-loc">한국기술교육대 인근</div>
+      <p>${fitWeatherState === 'loading' ? '예보를 불러오는 중…' :
+      '예보를 불러오지 못했어요. 직접 기온을 입력할 수 있어요.'}</p>
+      ${manual}${fitWeatherState === 'error' ?
+      '<button class="sm" onclick="loadWeather()">다시 불러오기</button>' : ''}
+      </section>`;
+  }
+  const {current:c, hourly:h, daily:d} = fitWeather;
+  const [icon, label] = fitCondition(c.weather_code, !!c.is_day);
+  // API가 반환한 한국 현지 시각끼리 비교하므로 휴대폰 시간대에 의존하지 않음
+  const hourKey = c.time.slice(0,13);
+  const start = h.time.findIndex(t => t.slice(0,13) >= hourKey);
+  const hours = start < 0 ? '' : h.time.slice(start, start+12).map((t,i) => {
+    const k = start+i;
+    return `<div class="fit-hour">${i === 0 && t.slice(0,13) === hourKey ?
+      '지금' : t.slice(11,13)+'시'}
+      <b>${fitCondition(h.weather_code[k], !!h.is_day[k])[0]}</b>
+      ${fitNum(h.temperature_2m[k],'°')}<br>
+      <small>💧${fitNum(h.precipitation_probability[k],'%')}</small></div>`;
+  }).join('');
+
+  const days = d.time.map((date,i) => {
+    const weekday = DOW[new Date(date+'T12:00:00').getDay()]+'요일';
+    return `<div class="fit-day"><span>${i ? weekday : '오늘'}</span>
+      <span>${fitCondition(d.weather_code[i])[0]} · 💧${fitNum(d.precipitation_probability_max[i],'%')}</span>
+      <span>${fitNum(d.temperature_2m_min[i],'°')} / ${fitNum(d.temperature_2m_max[i],'°')}</span></div>`;
+  }).join('');
+
+  return `<section class="card weather fit-sky ${c.is_day ? '' : 'night'}">
+    <div class="fit-loc">한국기술교육대 인근 · ${c.time.slice(11,16)} 기준</div>
+    <div class="fit-temp">${fitNum(c.temperature_2m,'°')}</div>
+    <div class="fit-meta">${icon} ${label} · 체감 ${fitNum(c.apparent_temperature,'°')}<br>
+    최저 ${fitNum(d.temperature_2m_min[0],'°')} / 최고 ${fitNum(d.temperature_2m_max[0],'°')}
+    · 바람 ${fitNum(c.wind_speed_10m,' km/h')}</div>
+    <div class="fit-hours" aria-label="시간별 날씨">${hours}</div>
+    <details class="fit-days"><summary>7일 예보 펼쳐보기</summary>${days}</details>
+    ${manual}
+    <div class="fit-note">예보: Open-Meteo · 💧는 강수 확률이에요.</div>
+    </section>`;
+}
+
+const fitOldToday = viewToday;
+viewToday = function () {
+  const box = document.createElement('div');
+  box.innerHTML = fitOldToday();
+  box.querySelector('.weather').outerHTML = fitWeatherCard();
+  return box.innerHTML;
+};
+
+loadWeather = async function () {
+  fitWeatherState = 'loading';
+  if (tab === 'today') render();
+  try {
+    const params = new URLSearchParams({
+      latitude: LAT, longitude: LON, timezone: 'Asia/Seoul', forecast_days: 7,
+      current: 'temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m',
+      hourly: 'temperature_2m,weather_code,is_day,precipitation_probability',
+      daily: 'temperature_2m_min,temperature_2m_max,weather_code,precipitation_probability_max'
+    });
+    const res = await fetch('https://api.open-meteo.com/v1/forecast?' + params);
+    if (!res.ok) throw new Error('forecast');
+    const data = await res.json();
+    if (!data.hourly?.time?.length || !data.daily?.time?.length ||
+        !Number.isFinite(data.current?.apparent_temperature)) throw new Error('data');
+    fitWeather = data;
+    temp = Math.round(data.current.apparent_temperature);
+    fitWeatherState = 'ready';
+  } catch {
+    fitWeather = null;
+    fitWeatherState = 'error';
+  }
+  // 다른 탭에서 옷을 등록하는 중이면 입력 화면을 다시 그리지 않음
+  if (tab === 'today') render();
+};
+// ===== 업데이트 끝 =====
 // ===== 시작 =====
 target = DAY_TYPES[todayType()].f;
 render();
