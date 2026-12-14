@@ -988,5 +988,94 @@ loadWeather();
   };
 })();
 </script>
+<script>
+(() => {
+  'use strict';
+
+  // 3D 마네킹과 '코디 결과' 화면이 있는 캠퍼스핏 버전용
+  if (typeof result !== 'function' || window.cfReasonsInstalled) return;
+  window.cfReasonsInstalled = true;
+
+  const originalResult = result;
+
+  result = function () {
+    const html = originalResult();
+
+    // 추천할 옷이 없으면 기존의 옷장·빨래통 안내를 그대로 표시
+    if (!look) return html;
+
+    const top = cloth(look.top);
+    const bottom = cloth(look.bottom);
+    if (!top || !bottom) return html;
+
+    const base = index >= 0 ? combos[index] : null;
+    const fields = ['top', 'bottom', 'outer', 'shoes', 'acc'];
+    const unchanged = base && fields.every(k =>
+      (base[k] ?? null) === (look[k] ?? null)
+    );
+
+    const title = unchanged
+      ? '왜 이 코디인가요?'
+      : base ? '지금 고른 코디는 어떤가요?' : '저장한 코디와 이날의 조건';
+
+    const lines = [];
+    const line = (label, text) => {
+      lines.push(`<p style="margin:8px 0">
+        <strong>${esc(label)}</strong> · ${esc(text)}</p>`);
+    };
+
+    // 1. 날씨: 실측 날씨라고 단정하지 않고, 추천에 쓰인 기준 기온을 표시
+    if (!matches(top) || !matches(bottom)) {
+      const outside = [top, bottom].filter(c => !matches(c)).map(c => c.name);
+      line('기온', `${outside.join(', ')}: 기준 기온 ${temp}°C에서 앱이 평소 추천하는 두께 범위 밖이에요. 직접 고른 옷은 그대로 유지해요.`);
+    } else {
+      const rule = temp >= 23
+        ? '얇은 상의만 추천 후보에 넣어요.'
+        : temp < 12
+          ? '얇은 상의는 추천 후보에서 제외해요.'
+          : '두꺼운 상의는 추천 후보에서 제외해요.';
+      line('기온', `기준 기온이 ${temp}°C라 ${rule} ${top.name}의 등록 두께는 ‘${thick[top.thickness]}’이에요.`);
+    }
+
+    // 2. 일정: 일정 기본값과 사용자가 조절한 값을 혼동하지 않음
+    const events = evs(forDay);
+    const defaultForDay = defaultLevel(forDay);
+    const avg = (Number(top.formality) + Number(bottom.formality)) / 2;
+    const avgText = `${top.name}와 ${bottom.name}의 평균 격식도는 ${avg}예요.`;
+
+    if (level !== defaultForDay) {
+      line('꾸밈 단계', `이날 기본값 ${defaultForDay} 대신 직접 선택한 ${level}단계가 기준이에요. ${avgText}`);
+    } else if (events.length) {
+      const keyEvent = events.find(e => TYPES[e.type]?.[1] === defaultForDay);
+      line('일정', `‘${keyEvent?.title || events[0].title}’ 일정에 맞춘 꾸밈 단계는 ${level}예요. ${avgText}`);
+    } else {
+      line('꾸밈 단계', `등록된 일정이 없어 요일 기본값인 ${level}단계를 사용해요. ${avgText}`);
+    }
+
+    // 3. 착용 이력: 기록이 없는 것과 실제로 입지 않은 것을 구분
+    const last = lastCombo(top.id, bottom.id);
+    if (last === 0) {
+      line('착용 기록', '이 날짜에 이미 착용한 것으로 기록한 상·하의 조합이에요.');
+    } else if (last !== null && last <= 7) {
+      line('착용 기록', `${last}일 전에 같은 상·하의를 입었어요. 최근에 입은 조합은 추천 순위를 낮추지만, 후보에서 완전히 빼지는 않아요.`);
+    } else if (S.wears.some(w => daysBetween(forDay, w.date) >= 0)) {
+      line('착용 기록', '이 날짜를 기준으로 최근 7일간 두 옷을 함께 입은 기록이 없어요.');
+    } else {
+      line('착용 기록', '이 날짜까지 등록된 착용 기록이 없어, 최근에 입었는지는 판단하지 않았어요.');
+    }
+
+    const card = `<section class="card" style="border-left:4px solid var(--accent)">
+      <h2>${title}</h2>${lines.join('')}
+    </section>`;
+
+    // 기존 3D·카메라 화면은 그대로 두고, 마네킹 바로 위에 설명만 삽입
+    const box = document.createElement('div');
+    box.innerHTML = html;
+    const stageCard = box.querySelector('#stage')?.closest('section');
+    if (stageCard) stageCard.insertAdjacentHTML('beforebegin', card);
+    return box.innerHTML;
+  };
+})();
+</script>
 </body>
 </html>
