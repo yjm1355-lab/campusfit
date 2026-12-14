@@ -699,5 +699,294 @@ render();
 loadWeather();
 </script>
 <script src="./tryon.js?v=1"></script>
+<script>
+(() => {
+  'use strict';
+
+  // '옷 또는 액세서리 등록'과 카메라 기능이 들어간 캠퍼스핏 버전용
+  if (document.getElementById('cf-cutout-dialog')) return;
+
+  const dialog = document.createElement('dialog');
+  dialog.id = 'cf-cutout-dialog';
+  dialog.setAttribute('aria-labelledby', 'cf-cutout-title');
+  dialog.innerHTML = `
+    <h2 id="cf-cutout-title">옷만 추출해서 등록</h2>
+    <p id="cf-cutout-status" role="status" aria-live="polite"></p>
+    <div id="cf-cutout-view" hidden>
+      <img id="cf-cutout-img" alt="투명 배경으로 추출한 옷">
+    </div>
+    <div id="cf-cutout-choices" class="actions"></div>
+    <div class="actions">
+      <button type="button" id="cf-cutout-save" class="main" disabled>
+        이 옷만 저장
+      </button>
+      <button type="button" id="cf-cutout-back">등록 화면으로 돌아가기</button>
+    </div>
+    <small>체크무늬는 투명한 부분이에요. 저장되는 사진에는 들어가지 않아요.</small>
+  `;
+  document.body.appendChild(dialog);
+
+  const style = document.createElement('style');
+  style.textContent = `
+    #cf-cutout-dialog {width:min(94vw,480px);max-height:90dvh;overflow:auto}
+    #cf-cutout-view {
+      border:1px solid #d9dce5;border-radius:12px;padding:8px;text-align:center;
+      background:repeating-conic-gradient(#eee 0% 25%,white 0% 50%) 0 0/20px 20px;
+    }
+    #cf-cutout-img {display:block;max-width:100%;height:32vh;max-height:320px;
+      object-fit:contain;margin:auto}
+    #cf-cutout-dialog [hidden] {display:none!important}
+  `;
+  document.head.appendChild(style);
+
+  const by = id => document.getElementById(id);
+  const status = by('cf-cutout-status');
+  const saveButton = by('cf-cutout-save');
+  const view = by('cf-cutout-view');
+  const preview = by('cf-cutout-img');
+  const choices = by('cf-cutout-choices');
+
+  // 의류 분할 모델이 사용하는 라벨 → 캠퍼스핏 품목
+  const groups = {
+    top: ['upperclothes', 'dress'],
+    outer: ['upperclothes'],
+    bottom: ['pants', 'skirt'],
+    shoes: ['leftshoe', 'rightshoe'],
+    hat: ['hat'],
+    glasses: ['sunglasses'],
+    bag: ['bag'],
+    scarf: ['scarf']
+  };
+
+  const names = {
+    upperclothes:'상의·겉옷', dress:'원피스', pants:'바지', skirt:'치마',
+    hat:'모자', sunglasses:'안경', bag:'가방', scarf:'머플러',
+    leftshoe:'왼쪽 신발', rightshoe:'오른쪽 신발', shoes:'신발 한 쌍'
+  };
+
+  const normalize = s => String(s).toLowerCase().replace(/[^a-z]/g, '');
+  let segmenterPromise = null;
+  let generation = 0;
+  let activeForm = null;
+  let cutout = '';
+  let sourcePhoto = '';
+  let allowForm = null;
+  let running = false;
+
+  async function getSegmenter() {
+    if (!segmenterPromise) {
+      segmenterPromise = (async () => {
+        const {pipeline, env} = await import(
+          'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2'
+        );
+        env.allowLocalModels = false;
+        // GitHub Pages 및 모바일 환경에서 공유 메모리 없이 실행
+        env.backends.onnx.wasm.numThreads = 1;
+        return pipeline(
+          'image-segmentation',
+          'Xenova/segformer_b2_clothes',
+          {quantized:true}
+        );
+      })().catch(err => {
+        segmenterPromise = null;
+        throw err;
+      });
+    }
+    return segmenterPromise;
+  }
+
+  function clearDialog() {
+    generation++;
+    activeForm = null;
+    sourcePhoto = '';
+    cutout = '';
+    saveButton.disabled = true;
+    choices.replaceChildren();
+    preview.removeAttribute('src');
+    view.hidden = true;
+    if (dialog.open) dialog.close();
+  }
+
+  by('cf-cutout-back').onclick = clearDialog;
+  dialog.addEventListener('cancel', e => {
+    e.preventDefault();
+    clearDialog();
+  });
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error('사진을 읽지 못했어요.'));
+      im.src = src;
+    });
+  }
+
+  // 선택한 의류 마스크만 원본 사진의 알파 채널로 사용한 뒤 여백 제거
+  function toTransparentPNG(im, masks) {
+    const scale = Math.min(1, 480 / Math.max(im.naturalWidth, im.naturalHeight));
+    const w = Math.max(1, Math.round(im.naturalWidth * scale));
+    const h = Math.max(1, Math.round(im.naturalHeight * scale));
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const g = cv.getContext('2d', {willReadFrequently:true});
+    g.drawImage(im, 0, 0, w, h);
+
+    const pixels = g.getImageData(0, 0, w, h);
+    let x0=w, y0=h, x1=-1, y1=-1;
+    for (let y=0; y<h; y++) {
+      for (let x=0; x<w; x++) {
+        let alpha = 0;
+        for (const m of masks) {
+          const mx = Math.min(m.width-1, Math.floor(x*m.width/w));
+          const my = Math.min(m.height-1, Math.floor(y*m.height/h));
+          alpha = Math.max(alpha, m.data[(my*m.width+mx)*m.channels]);
+        }
+        const i = (y*w+x)*4+3;
+        pixels.data[i] = Math.round(pixels.data[i]*alpha/255);
+        if (pixels.data[i]>32) {
+          x0=Math.min(x0,x); x1=Math.max(x1,x);
+          y0=Math.min(y0,y); y1=Math.max(y1,y);
+        }
+      }
+    }
+    if (x1<=x0 || y1<=y0) throw new Error('선택한 옷의 영역이 비어 있어요.');
+    g.putImageData(pixels, 0, 0);
+
+    const out = document.createElement('canvas');
+    out.width=x1-x0+1; out.height=y1-y0+1;
+    out.getContext('2d').drawImage(cv,x0,y0,out.width,out.height,0,0,out.width,out.height);
+    return out.toDataURL('image/png');
+  }
+
+  function showChoice(im, entry) {
+    try {
+      cutout = toTransparentPNG(im, entry.masks);
+      preview.src = cutout;
+      view.hidden = false;
+      saveButton.disabled = false;
+      status.textContent = `‘${names[entry.label] || entry.label}’ 추출 결과예요. 원하는 옷만 남았는지 확인하세요.`;
+    } catch (err) {
+      cutout='';
+      view.hidden=true;
+      saveButton.disabled=true;
+      status.textContent=err.message;
+    }
+  }
+
+  async function prepare(form, src) {
+    if (running) {
+      alert('앞선 사진 처리가 끝나는 중이에요. 잠시 후 다시 눌러 주세요.');
+      return;
+    }
+    running=true;
+    const token=++generation;
+    const cat = by('cat').value;
+    const kind = by('kind')?.value;
+    const target = groups[cat==='acc' ? kind : cat] || [];
+
+    activeForm=form;
+    sourcePhoto=src;
+    cutout='';
+    view.hidden=true;
+    choices.replaceChildren();
+    saveButton.disabled=true;
+    status.textContent='의류 인식 모델을 준비하고 있어요. 첫 실행은 다운로드 때문에 시간이 걸릴 수 있어요.';
+    dialog.showModal();
+
+    try {
+      const [segment, im] = await Promise.all([getSegmenter(), loadImage(src)]);
+      if(token!==generation) return;
+      status.textContent='사진에서 선택한 품목을 찾고 있어요…';
+
+      const parts = await segment(src);
+      if(token!==generation) return;
+
+      const found = parts.map(p=>({
+        label:normalize(p.label), mask:p.mask
+      })).filter(p=>target.includes(p.label) && p.mask?.data);
+
+      if(!found.length) {
+        status.textContent='선택한 품목을 찾지 못했어요. 품목을 확인하거나 옷 한 벌을 정면에서 다시 찍어 주세요. 원본은 저장하지 않았어요.';
+        return;
+      }
+
+      const entries = cat==='shoes'
+        ? [{label:'shoes', masks:found.map(p=>p.mask)}]
+        : [...new Set(found.map(p=>p.label))].map(label=>({
+            label, masks:found.filter(p=>p.label===label).map(p=>p.mask)
+          }));
+
+      if(entries.length>1) {
+        for(const e of entries) {
+          const b=document.createElement('button');
+          b.type='button';
+          b.textContent=names[e.label] || e.label;
+          b.onclick=()=>showChoice(im,e);
+          choices.appendChild(b);
+        }
+      }
+      showChoice(im,entries[0]);
+    } catch (err) {
+      if(token!==generation) return;
+      console.error('CampusFit 의류 추출:',err);
+      status.textContent='옷 추출을 완료하지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요. 원본은 저장하지 않았어요.';
+    } finally {
+      running=false;
+    }
+  }
+
+  // 기존 등록 폼 저장 직전에만 개입하므로 촬영과 앨범 선택 모두 적용됨
+  document.addEventListener('submit', e=>{
+    const form=e.target;
+    if(!(form instanceof HTMLFormElement) ||
+       !form.querySelector('#cn') || !form.querySelector('#add')) return;
+
+    if(allowForm===form) {
+      allowForm=null;
+      return;
+    }
+    // 사진 없이 이름·태그만 등록하는 기존 기능은 유지
+    if(typeof photo==='undefined' || !photo) return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if(photoBusy || !form.reportValidity()) return;
+
+    if(!by('cn').value.trim()) {
+      by('cn').focus();
+      return;
+    }
+    prepare(form,photo);
+  },true);
+
+  saveButton.onclick=()=>{
+    if(!cutout || !activeForm?.isConnected) return;
+
+    const form=activeForm;
+    if(photo!==sourcePhoto) {
+      clearDialog();
+      alert('등록 사진이 변경됐어요. 다시 등록해 주세요.');
+      return;
+    }
+
+    // 원본 대신 투명 PNG를 기존 옷장 저장 함수에 전달
+    photo=cutout;
+    const img=by('preview');
+    if(img) {
+      img.src=cutout;
+      img.hidden=false;
+    }
+
+    allowForm=form;
+    clearDialog();
+    try {
+      form.requestSubmit();
+    } finally {
+      allowForm=null;
+    }
+  };
+})();
+</script>
 </body>
 </html>
